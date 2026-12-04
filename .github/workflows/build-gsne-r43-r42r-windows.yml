@@ -1,0 +1,143 @@
+name: GSNE R43 R42R Windows x64 H51 evaluation build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract exact R42R source archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path logs,dist | Out-Null
+          $zip = 'GSNE_R43_R42R_WINDOWS_BUILD_SOURCE_20261204.zip'
+          $expected = '7df709d1be235ae093e126cb109a9d0a9657111af891da0dac527be81d2611ac'
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw 'Source archive SHA-256 mismatch' }
+          python -m zipfile -t $zip
+          python -m zipfile -e $zip src
+          python -c "import pathlib,hashlib; p=pathlib.Path('src'); r=(p/'BUILD_SHA256SUMS.txt').read_text().splitlines(); assert len(r)==3453; assert {n for h,n in (x.split('  ',1) for x in r)}=={f.relative_to(p).as_posix() for f in p.rglob('*') if f.is_file()}-{'BUILD_SHA256SUMS.txt'}; assert all(hashlib.sha256((p/n).read_bytes()).hexdigest()==h for h,n in (x.split('  ',1) for x in r)); print('Source manifest:',len(r),'verified')" | Tee-Object logs/source-verification.txt
+          $actual | Out-File -Append logs/source-verification.txt
+      - name: Acquire pinned dependency sources and install libraries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git clone --depth 1 --branch 2026.03.18 https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg rev-parse HEAD | Tee-Object logs/vcpkg-commit.txt
+          & .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          & .\vcpkg\vcpkg.exe install zlib 'libarchive[core]' openssl --triplet x64-windows-static --host-triplet x64-windows
+          & .\vcpkg\vcpkg.exe list | Tee-Object logs/vcpkg-libraries.txt
+          curl.exe --fail --location --retry 3 'https://archives.boost.io/release/1.83.0/source/boost_1_83_0.zip' --output boost.zip
+          $hash = (Get-FileHash boost.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'c86bd9d9eef795b4b0d3802279419fde5221922805b073b9bd822edecb1ca28e') { throw 'Boost archive SHA mismatch' }
+          python -m zipfile -e boost.zip boost
+          if (!(Test-Path boost/boost_1_83_0/boost/json/src.hpp)) { throw 'Boost.JSON headers missing' }
+      - name: Build GSNE with original F3 FX-1B cores and JUCE editor
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolchain = (Resolve-Path vcpkg/scripts/buildsystems/vcpkg.cmake).Path
+          $boost = (Resolve-Path boost/boost_1_83_0).Path
+          $archive = (Resolve-Path 'vcpkg/installed/x64-windows-static/lib/archive.lib').Path
+          $archiveHeaders = (Resolve-Path 'vcpkg/installed/x64-windows-static/include').Path
+          if (!(Test-Path $archive -PathType Leaf)) { throw 'Release LibArchive missing' }
+          foreach ($header in @('archive.h','archive_entry.h','openssl/sha.h','zlib.h')) {
+            if (!(Test-Path (Join-Path $archiveHeaders $header) -PathType Leaf)) { throw "Dependency header missing: $header" }
+          }
+          cmake -S src/product -B build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$toolchain" '-DVCPKG_TARGET_TRIPLET=x64-windows-static' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' "-DGSNE_BOOST_INCLUDE=$boost" '-DCMAKE_CXX_FLAGS_INIT=/DBOOST_ALL_NO_LIB /DBOOST_JSON_NO_LIB /DBOOST_CONTAINER_NO_LIB' "-DLibArchive_LIBRARY:FILEPATH=$archive" "-DLibArchive_INCLUDE_DIR:PATH=$archiveHeaders" 2>&1 | Tee-Object logs/configure.log
+          $line = (Select-String -Path build/CMakeCache.txt -Pattern '^LibArchive_LIBRARY:FILEPATH=').Line
+          if (!$line -or ($line -replace '^LibArchive_LIBRARY:FILEPATH=','').Replace('\','/') -ne $archive.Replace('\','/')) { throw 'LibArchive release path mismatch' }
+          $line | Out-File logs/libarchive-release-selection.txt
+          [xml]$fxProject = Get-Content build/gsne_fx1b_stage.vcxproj -Raw
+          $fxIncludes = @($fxProject.SelectNodes("//*[local-name()='AdditionalIncludeDirectories']") | ForEach-Object { $_.InnerText })
+          $fxDefines = @($fxProject.SelectNodes("//*[local-name()='PreprocessorDefinitions']") | ForEach-Object { $_.InnerText })
+          $fxIncludes | Out-File logs/fx1b-include-dirs.txt
+          $fxDefines | Out-File logs/fx1b-definitions.txt
+          if (!(($fxIncludes -join ';').Replace('\','/').ToLowerInvariant().Contains($archiveHeaders.Replace('\','/').ToLowerInvariant()))) { throw 'FX-1B dependency include path missing' }
+          if (($fxDefines -join ';') -notmatch '(?:^|;)LIBARCHIVE_STATIC(?:;|$)') { throw 'FX-1B static LibArchive definition missing' }
+          cmake --build build --config Release --target GSNE_S20_Prototype --parallel 2 2>&1 | Tee-Object logs/build.log
+          if (Select-String -Path logs/build.log -Pattern 'LNK4098' -Quiet) { throw 'CRT conflict remains; inspect build.log' }
+          $module = 'build/GSNE_S20_Prototype.vst3/Contents/x86_64-win/GSNE_S20_Prototype.vst3'
+          if (!(Test-Path $module -PathType Leaf)) { throw 'Windows module missing' }
+          Get-FileHash $module -Algorithm SHA256 | Format-List | Out-File logs/binary-sha256.txt
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (!$dumpbin) { throw 'dumpbin not found' }
+          & $dumpbin.FullName /headers /exports /dependents $module | Tee-Object logs/pe-audit.txt
+          $pe = Get-Content logs/pe-audit.txt -Raw
+          if ($pe -notmatch '8664 machine' -or $pe -notmatch 'GetPluginFactory' -or $pe -notmatch 'InitDll' -or $pe -notmatch 'ExitDll') { throw 'PE x64 or VST3 entry points missing' }
+      - name: Build and run native Windows UI timer probe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S src/R42R_evidence/native_timer -B timer-build -G 'Visual Studio 17 2022' -A x64 2>&1 | Tee-Object logs/native-timer-configure.log
+          cmake --build timer-build --config Release --target gsne_native_timer_probe 2>&1 | Tee-Object logs/native-timer-build.log
+          $probe = Get-ChildItem timer-build -Recurse -Filter gsne_native_timer_probe.exe | Select-Object -First 1
+          if (!$probe) { throw 'Native timer probe missing' }
+          & $probe.FullName 2>&1 | Tee-Object logs/native-timer.log
+          if ($LASTEXITCODE -ne 0 -or (Get-Content logs/native-timer.log -Raw) -notmatch 'PASS native Win32 timer:') { throw 'Native timer probe failed' }
+      - name: Build and run official VST3 SDK validator
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The pinned SDK source is inside the verified archive.
+          Get-FileHash src/validator-sdk/CMakeLists.txt -Algorithm SHA256 | Out-File logs/validator-sdk-source.txt
+          cmake -S src/validator-sdk -B validator-build -G 'Visual Studio 17 2022' -A x64 -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF -DSMTG_RUN_VST_VALIDATOR=OFF -DSMTG_CREATE_PLUGIN_LINK=OFF 2>&1 | Tee-Object logs/validator-configure.log
+          cmake --build validator-build --config Release --target validator --parallel 2 2>&1 | Tee-Object logs/validator-build.log
+          $validator = Get-ChildItem validator-build -Recurse -Filter validator.exe | Select-Object -First 1
+          if (!$validator) { throw 'Validator not found' }
+          & $validator.FullName --selftest 2>&1 | Tee-Object logs/validator-selftest.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator selftest exit failure' }
+          $self = Get-Content logs/validator-selftest.log -Raw
+          if ($self -notmatch 'Executed 51 Tests\.' -or $self -notmatch '(?m)^0 failed test\(s\)\.') { throw 'Validator selftest summary missing' }
+          $bundle = (Resolve-Path build/GSNE_S20_Prototype.vst3).Path
+          & $validator.FullName $bundle 2>&1 | Tee-Object logs/validator.log
+          if ($LASTEXITCODE -ne 0) { throw 'Validator exit failure' }
+          $result = Get-Content logs/validator.log -Raw
+          if ($result -notmatch 'Result:\s*47 tests passed, 0 tests failed') { throw 'Validator success summary missing' }
+      - name: Stage DAW evaluation package (no ROM)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item build/GSNE_S20_Prototype.vst3 dist/ -Recurse
+          Copy-Item logs dist/ -Recurse
+          New-Item -ItemType Directory -Force dist/licenses,dist/title_packages/F3,dist/title_packages/FX1B | Out-Null
+          Copy-Item src/packages/*.gsnetitle dist/title_packages/F3/
+          Copy-Item src/package/integration/title_packages/*.zip dist/title_packages/FX1B/
+          Copy-Item src/product/sdk/LICENSE.txt dist/licenses/VST3-LICENSE.txt
+          Copy-Item src/product/juce/LICENSE.md dist/licenses/JUCE-LICENSE.md
+          Copy-Item src/product/Musashi-master/readme.txt dist/licenses/Musashi-readme.txt
+          Copy-Item src/product/src/core/LICENSE*.txt dist/licenses/
+          Copy-Item src/licenses/*.txt dist/licenses/
+          Copy-Item boost/boost_1_83_0/LICENSE_1_0.txt dist/licenses/Boost-LICENSE.txt
+          foreach($name in @('libarchive','zlib','openssl')) {
+            Copy-Item "vcpkg/installed/x64-windows-static/share/$name/copyright" "dist/licenses/$name-copyright.txt"
+          }
+          Copy-Item src/BUILD_SHA256SUMS.txt dist/SOURCE_SHA256SUMS.txt
+          Copy-Item src/R42R_evidence/WINDOWS_BUILD_README_JA.md dist/README_JA.md
+          Copy-Item src/R42R_evidence dist/ -Recurse
+          'R43 R42R H51 evaluation: exact R42Q source; F3 and ZSG-2 Legacy/HQ SRC, common notification. R31 is separate. Native Win32 timer probe and Validator are not DAW/audio acceptance. Six titles, no ROM. Back up old plugin/projects, do not install same FUID twice, R19 ALL92 MIDI unchanged, R26 not adopted.' | Out-File dist/README.txt -Encoding utf8
+          $root = (Resolve-Path dist).Path
+          Get-ChildItem dist -Recurse -File | Where-Object { $_.FullName -ne (Join-Path $root 'SHA256SUMS.txt') } | Sort-Object FullName | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), ([IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/')) } | Out-File dist/SHA256SUMS.txt -Encoding utf8
+      - name: Upload Windows evaluation build
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-R43-R42R-windows-x64-evaluation
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSNE-R43-R42R-windows-build-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14
